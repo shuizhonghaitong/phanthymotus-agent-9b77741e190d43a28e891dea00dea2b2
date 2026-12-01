@@ -141,10 +141,20 @@ class PerceptionBundle:
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
             from plugins.asr import ASRPlugin
-            self._plugins.append(
-                ASRPlugin(plugins_cfg["asr"], executor, speaker=speaker_plugin))
-            log.info("ASRPlugin loaded (speaker=%s)",
-                     "yes" if speaker_plugin else "no")
+            try:
+                self._plugins.append(
+                    ASRPlugin(plugins_cfg["asr"], executor, speaker=speaker_plugin))
+                log.info("ASRPlugin loaded (speaker=%s)",
+                         "yes" if speaker_plugin else "no")
+            except Exception:
+                # The ASR constructor downloads and loads the recognition
+                # weights; a transient model-fetch failure must not take the
+                # whole bundle down. The MCP/WebSocket servers still come up,
+                # and the /ws/asr path builds its adapter per connection, so a
+                # dropped model fetch self-heals on the next connection.
+                log.error("ASRPlugin failed to load; continuing without it "
+                          "(the /ws/asr path retries on the next connection)",
+                          exc_info=True)
 
         tts_plugin = None
         if plugins_cfg.get("tts", {}).get("enabled", False):
@@ -617,15 +627,23 @@ async def _ws_asr_handler(websocket):
     """Handle a /ws/asr WebSocket connection.
 
     Protocol:
-      1. Client sends a JSON text frame with ASR config:
-         {"provider":"openai","url":"...","key":"...","model":"...","language":"zh-CN"}
+      1. Client sends a JSON text frame with ASR config. Legacy
+         provider/url/key/model fields are accepted and **ignored**: the
+         offline_strict policy forbids any external or internal LLM/TTS API
+         gateway, so recognition always runs on the on-device sherpa-onnx
+         model. Optional local fields: asr_model, device, num_threads,
+         language.
       2. Client sends binary frames: raw PCM16 chunks (512 samples @ 16kHz)
-      3. Server sends JSON text frames with transcription:
-         {"text": "识别结果"}
+      3. Server sends JSON text frames with transcription, one per completed
+         VAD utterance: {"type": "asr_result", "payload": {"text": "识别结果"}}
       4. Client sends text "flush" to force-flush remaining speech
     """
-    from plugins.asr import VadSession, _build_asr_adapter, _pcm16_to_wav
+    from plugins.asr import VadSession, _acquire_ws_adapter, _pcm16_to_wav
     import websockets
+    # Explicit submodule import: plain `import websockets` does not expose the
+    # .exceptions attribute on websockets>=14, and the jetson image installs
+    # websockets unpinned — the handler must not crash on a clean disconnect.
+    from websockets.exceptions import ConnectionClosed as _WSConnClosed
 
     # 1. Receive config frame
     try:
@@ -634,19 +652,29 @@ async def _ws_asr_handler(websocket):
     except Exception as e:
         log.warning(f"[ws_asr] invalid config frame: {e}")
         return
+    if not isinstance(cfg, dict):
+        cfg = {}
 
-    adapter = _build_asr_adapter(cfg)
+    adapter = _acquire_ws_adapter(cfg)
     language = cfg.get('language', 'zh-CN')
 
     if adapter is None:
-        await websocket.send(json.dumps({'type': 'asr_error', 'payload': {'error': 'ASR adapter not configured'}}))
+        await websocket.send(json.dumps({'type': 'asr_error', 'payload': {'error': 'ASR adapter not available (offline local model failed to load)'}}))
         return
 
     session = VadSession()
-    session.init()
+    try:
+        session.init()
+    except Exception as e:
+        log.error(f"[ws_asr] VAD init failed: {e}")
+        try:
+            await websocket.send(json.dumps({'type': 'asr_error', 'payload': {'error': f'VAD init failed: {e}'}}))
+        except Exception:
+            pass
+        return
 
     await websocket.send(json.dumps({'type': 'asr_ready', 'payload': {'language': language}}))
-    log.info(f"[ws_asr] client connected, provider={cfg.get('provider','?')}")
+    log.info(f"[ws_asr] client connected, model={cfg.get('asr_model', 'default')}")
 
     async def _transcribe_and_send(pcm: bytes):
         try:
@@ -663,20 +691,25 @@ async def _ws_asr_handler(websocket):
             except Exception:
                 pass
 
+    def _drain(first):
+        """The first utterance plus any outbox backlog from the same chunk."""
+        results = [first] if first is not None else []
+        while True:
+            extra = session.pop_pending()
+            if extra is None:
+                return results
+            results.append(extra)
+
     try:
         async for msg in websocket:
             if isinstance(msg, bytes):
-                result = session.process_chunk(msg, __import__('time').time())
-                if result:
-                    utterance, _, _ = result
+                for utterance, _, _ in _drain(session.process_chunk(msg, time.time())):
                     await _transcribe_and_send(utterance)
             elif isinstance(msg, str):
                 if msg == 'flush':
-                    result = session.flush() if hasattr(session, 'flush') else None
-                    if result:
-                        utterance = result[0] if isinstance(result, tuple) else result
+                    for utterance, _, _ in _drain(session.flush()):
                         await _transcribe_and_send(utterance)
-    except websockets.exceptions.ConnectionClosed:
+    except _WSConnClosed:
         pass
     except Exception as e:
         log.warning(f"[ws_asr] connection error: {e}")
@@ -752,8 +785,10 @@ def main():
     global _bundle
 
     cfg      = _load_config()
-    mcp_port = int(cfg.get("mcp_port", 15720))
-    ws_port  = int(cfg.get("ws_port",  15721))
+    # Leaderboard requirement: ports come from the environment first
+    # (MCP_PORT / WS_PORT); config.yaml is the fallback.
+    mcp_port = int(os.environ.get("MCP_PORT") or cfg.get("mcp_port", 15720))
+    ws_port  = int(os.environ.get("WS_PORT") or cfg.get("ws_port", 15721))
 
     log.info(f"perception bundle starting, mcp_port={mcp_port}, ws_port={ws_port}")
     log.info(f"config: plugins.asr.enabled={cfg.get('plugins',{}).get('asr',{}).get('enabled')}, "
